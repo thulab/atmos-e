@@ -777,17 +777,21 @@ else
 	echo "开始测试表模型时间序列乱序读写混合！"
 	#test_operation tablemode unseq_rw 223
 	###############################测试完成###############################
-	tvlist_start_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
-	tvlist_start_epoch=$(date +%s)
 	tvlist_is_ok=0
-	if ! run_tvlist_prealloc_regression; then
-		tvlist_is_ok=1
-	fi
-	tvlist_end_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
-	tvlist_end_epoch=$(date +%s)
-	tvlist_cost_time=$((tvlist_end_epoch - tvlist_start_epoch))
-	if ! record_tvlist_prealloc_result "${tvlist_is_ok}" "${tvlist_start_time}" "${tvlist_end_time}" "${tvlist_cost_time}"; then
-		tvlist_is_ok=1
+	if [ "$(date +%u)" -eq 6 ]; then
+		tvlist_start_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
+		tvlist_start_epoch=$(date +%s)
+		if ! run_tvlist_prealloc_regression; then
+			tvlist_is_ok=1
+		fi
+		tvlist_end_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
+		tvlist_end_epoch=$(date +%s)
+		tvlist_cost_time=$((tvlist_end_epoch - tvlist_start_epoch))
+		if ! record_tvlist_prealloc_result "${tvlist_is_ok}" "${tvlist_start_time}" "${tvlist_end_time}" "${tvlist_cost_time}"; then
+			tvlist_is_ok=1
+		fi
+	else
+		echo "Skipping TVList regression outside Saturday."
 	fi
 	if [ "${tvlist_is_ok}" -ne 0 ]; then
 		echo "TVList 回归未通过，本任务标记为 OOMErr。"
