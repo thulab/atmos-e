@@ -675,7 +675,7 @@ monitor_test_status() { # 监控两组 benchmark，必须都生成结果文件�
 	while true; do
 		now_epoch=$(date +%s)
 		elapsed=$((now_epoch - m_start_time))
-		if [ "${elapsed}" -ge 864000 ]; then
+		if [ "${elapsed}" -ge 950400 ]; then
 			echo "测试超时，生成兜底结果" >&2
 			end_time=-1
 			cost_time=-1
