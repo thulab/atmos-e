@@ -11,6 +11,11 @@
 ACCOUNT=root
 IoTDB_PW=TimechoDB@2021
 test_type=cluster_insert_2
+# TDE is enabled by default. The password comes from the exported TimechoDB wallet environment variable.
+TDE_ENABLED="${CLUSTER_INSERT_2_TDE:-true}"
+TDE_WALLET_DIR="${CLUSTER_INSERT_2_TDE_WALLET_DIR:-/data/cluster/first-rest-test/tde-wallet}"
+TDE_WALLET_PASSWORD="${TIMECHODB_KEY_WALLET_PASSWORD:-${CLUSTER_INSERT_2_TDE_WALLET_PASSWORD:-TimechoDB@2021}}"
+TDE_WALLET_PASSWORD_ENV="TIMECHODB_KEY_WALLET_PASSWORD"
 #初始环境存放路径
 INIT_PATH=/root/zk_test
 ATMOS_PATH=${INIT_PATH}/atmos-e
@@ -29,6 +34,42 @@ REPOS_PATH=/nasdata/repository/master
 TEST_PATH=/data/cluster/first-rest-test
 TEST_DATANODE_PATH=${TEST_PATH}/DN/apache-iotdb
 TEST_CONFIGNODE_PATH=${TEST_PATH}/CN/apache-iotdb
+
+validate_tde_settings() {
+	case "${TDE_ENABLED}" in
+		true|false) ;;
+		*) echo "CLUSTER_INSERT_2_TDE must be true or false" >&2; return 1 ;;
+	esac
+	if [ "${TDE_ENABLED}" != "true" ]; then
+		return 0
+	fi
+	if [ -z "${TDE_WALLET_PASSWORD}" ]; then
+		echo "CLUSTER_INSERT_2_TDE_WALLET_PASSWORD must be set when TDE is enabled" >&2
+		return 1
+	fi
+	if [ -z "${TDE_WALLET_DIR}" ] || [[ ! "${TDE_WALLET_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+		echo "CLUSTER_INSERT_2_TDE_WALLET_DIR must be an absolute path containing only letters, digits, dots, underscores, slashes, and hyphens" >&2
+		return 1
+	fi
+	if [[ "${TDE_WALLET_DIR}" == *"/../"* || "${TDE_WALLET_DIR}" == */.. || "${TDE_WALLET_DIR}" == *"/./"* ]]; then
+		echo "CLUSTER_INSERT_2_TDE_WALLET_DIR must not contain relative path components" >&2
+		return 1
+	fi
+	if [[ "${TDE_WALLET_DIR}" == *$'\n'* || "${TDE_WALLET_DIR}" == *$'\r'* || "${TDE_WALLET_PASSWORD}" == *$'\n'* || "${TDE_WALLET_PASSWORD}" == *$'\r'* ]]; then
+		echo "TDE wallet path and password must not contain line breaks" >&2
+		return 1
+	fi
+	if [[ "${TDE_WALLET_DIR}" == "/" || "${TDE_WALLET_DIR}" == "${TEST_PATH}" ]]; then
+		echo "TDE wallet directory must not be the filesystem root or TEST_PATH itself" >&2
+		return 1
+	fi
+	if ! [[ "${TDE_WALLET_PASSWORD_ENV}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+		echo "Invalid TDE wallet password environment variable name" >&2
+		return 1
+	fi
+}
+
+validate_tde_settings || exit 2
 # 1. org.apache.iotdb.consensus.simple.SimpleConsensus
 # 2. org.apache.iotdb.consensus.ratis.RatisConsensus
 # 3. org.apache.iotdb.consensus.iot.IoTConsensus
@@ -172,6 +213,117 @@ configure_tvlist_datanode_jvm_options() {
 		printf '\n%s\n' 'JAVA_OPTS="${JAVA_OPTS:-} -XX:-UseCompressedOops"' >> "${datanode_env}"
 	fi
 }
+
+configure_tde() {
+	local config_file=""
+	for config_file in \
+		"${TEST_CONFIGNODE_PATH}/conf/iotdb-system.properties" \
+		"${TEST_DATANODE_PATH}/conf/iotdb-system.properties"; do
+		printf '%s\n' \
+			'enable_tde=true' \
+			'key_management_type=wallet' \
+			"wallet_dir=${TDE_WALLET_DIR}" >> "${config_file}"
+	done
+}
+
+wait_for_remote_process() {
+	local host="$1"
+	local process_name="$2"
+	local attempt=""
+	for ((attempt = 1; attempt <= 60; attempt++)); do
+		if ssh "${ACCOUNT}@${host}" "jps | grep -w '${process_name}' | grep -v grep >/dev/null"; then
+			return 0
+		fi
+		sleep 2
+	done
+	echo "${process_name} did not start on ${host}" >&2
+	return 1
+}
+
+wait_for_seed_wallet() {
+	local host="$1"
+	local attempt=""
+	local wallet_file=""
+	for ((attempt = 1; attempt <= 60; attempt++)); do
+		wallet_file=$(ssh "${ACCOUNT}@${host}" \
+			"if [ -d '${TDE_WALLET_DIR}' ]; then find '${TDE_WALLET_DIR}' -type f -print -quit; fi" 2>/dev/null) || return 1
+		if [ -n "${wallet_file}" ]; then
+			echo "Seed ConfigNode created a wallet file at ${wallet_file}"
+			return 0
+		fi
+		if ! ssh "${ACCOUNT}@${host}" "jps | grep -w ConfigNode | grep -v grep >/dev/null"; then
+			echo "Seed ConfigNode stopped before its wallet was created on ${host}" >&2
+			return 1
+		fi
+		sleep 2
+	done
+	echo "Seed ConfigNode did not create wallet files in ${TDE_WALLET_DIR}" >&2
+	return 1
+}
+
+distribute_tde_wallet() {
+	local seed_host="${C_IP_list[1]}"
+	local run_id="$$.${RANDOM}.${RANDOM}"
+	local target_host=""
+	local target_staging=""
+	local target_backup=""
+	local node_index=""
+
+	if ! ssh "${ACCOUNT}@${seed_host}" \
+		"find '${TDE_WALLET_DIR}' -type f -print -quit | grep -q ."; then
+		echo "Seed ConfigNode wallet is missing" >&2
+		return 1
+	fi
+	echo "Distributing the Seed ConfigNode wallet over authenticated SCP"
+
+	for ((node_index = 1; node_index <= 5; node_index++)); do
+		target_host="${D_IP_list[${node_index}]}"
+		if [ "${target_host}" = "${seed_host}" ]; then
+			continue
+		fi
+		target_staging="${TDE_WALLET_DIR}.cluster_insert_2_stage_${run_id}"
+		target_backup="${TDE_WALLET_DIR}.cluster_insert_2_backup_${run_id}"
+		if ! ssh "${ACCOUNT}@${target_host}" \
+			"test ! -e '${target_backup}' && mkdir -m 700 -- '${target_staging}'"; then
+			echo "Unable to prepare a private wallet staging directory on ${target_host}" >&2
+			return 1
+		fi
+		if ! scp -3 -rp "${ACCOUNT}@${seed_host}:${TDE_WALLET_DIR}/." \
+			"${ACCOUNT}@${target_host}:${target_staging}/"; then
+			ssh "${ACCOUNT}@${target_host}" "rm -rf -- '${target_staging}'" >/dev/null 2>&1
+			echo "Failed to distribute the Seed ConfigNode wallet to ${target_host}" >&2
+			return 1
+		fi
+		if ! ssh "${ACCOUNT}@${target_host}" \
+			"find '${target_staging}' -type f -print -quit | grep -q ."; then
+			ssh "${ACCOUNT}@${target_host}" "rm -rf -- '${target_staging}'" >/dev/null 2>&1
+			echo "Seed ConfigNode wallet copy is empty on ${target_host}" >&2
+			return 1
+		fi
+		if ! ssh "${ACCOUNT}@${target_host}" \
+			"if [ -e '${TDE_WALLET_DIR}' ]; then mv -- '${TDE_WALLET_DIR}' '${target_backup}' || exit 1; fi; if ! mv -- '${target_staging}' '${TDE_WALLET_DIR}'; then if [ -e '${target_backup}' ]; then mv -- '${target_backup}' '${TDE_WALLET_DIR}'; fi; exit 1; fi"; then
+			ssh "${ACCOUNT}@${target_host}" "rm -rf -- '${target_staging}'" >/dev/null 2>&1
+			echo "Failed to install the Seed wallet on ${target_host}" >&2
+			return 1
+		fi
+		echo "Seed ConfigNode wallet installed on ${target_host}"
+		ssh "${ACCOUNT}@${target_host}" "rm -rf -- '${target_backup}'" || {
+			return 1
+		}
+	done
+}
+
+start_iotdb_node() {
+	local host="$1"
+	local start_command="$2"
+	if [ "${TDE_ENABLED}" = "true" ]; then
+		printf '%s\n' "${TDE_WALLET_PASSWORD}" | ssh "${ACCOUNT}@${host}" \
+			"IFS= read -r ${TDE_WALLET_PASSWORD_ENV} || exit 1; export ${TDE_WALLET_PASSWORD_ENV}; ${start_command}"
+	else
+		ssh "${ACCOUNT}@${host}" "${start_command}"
+	fi
+}
+
 # 根据协议版本选择双集群 Benchmark 使用的客户端类。
 set_protocol_class() {
 	config_node=$1
@@ -253,19 +405,35 @@ do
 	ssh ${ACCOUNT}@${D_IP_list[${i}]} "echo \"dn_internal_address=${D_IP_list[${i}]}\" >> ${TEST_DATANODE_PATH}/conf/iotdb-system.properties"
 	ssh ${ACCOUNT}@${D_IP_list[${i}]} "echo \"dn_seed_config_node=${dcn_str}\" >> ${TEST_DATANODE_PATH}/conf/iotdb-system.properties"
 done
-#启动config_num个IoTDB ConfigNode节点
-for (( j = 1; j <= $config_num; j++ ))
-do
-	echo "starting IoTDB ConfigNode on ${C_IP_list[${j}]} ..."
-	pid3=$(ssh ${ACCOUNT}@${C_IP_list[${j}]} "${TEST_CONFIGNODE_PATH}/sbin/start-confignode.sh > /dev/null 2>&1 &")
-	#主节点需要先启动，所以等待10秒是为了保证主节点启动完毕
+# Seed ConfigNode alone initializes the authoritative wallet before any other node starts.
+if [ "${TDE_ENABLED}" = "true" ]; then
+	echo "Starting Seed ConfigNode on ${C_IP_list[1]} to initialize the authoritative TDE wallet"
+	start_iotdb_node "${C_IP_list[1]}" "${TEST_CONFIGNODE_PATH}/sbin/start-confignode.sh > /dev/null 2>&1 < /dev/null &" || return 1
+	wait_for_remote_process "${C_IP_list[1]}" ConfigNode || return 1
+	wait_for_seed_wallet "${C_IP_list[1]}" >/dev/null || return 1
+	distribute_tde_wallet || return 1
 	sleep 10
-done
+	for ((j = 2; j <= config_num; j++)); do
+		echo "starting IoTDB ConfigNode on ${C_IP_list[${j}]} ..."
+		start_iotdb_node "${C_IP_list[${j}]}" "${TEST_CONFIGNODE_PATH}/sbin/start-confignode.sh > /dev/null 2>&1 < /dev/null &" || return 1
+		wait_for_remote_process "${C_IP_list[${j}]}" ConfigNode || return 1
+	done
+else
+	for ((j = 1; j <= config_num; j++)); do
+		echo "starting IoTDB ConfigNode on ${C_IP_list[${j}]} ..."
+		ssh "${ACCOUNT}@${C_IP_list[${j}]}" "${TEST_CONFIGNODE_PATH}/sbin/start-confignode.sh > /dev/null 2>&1 < /dev/null &" || return 1
+		sleep 10
+	done
+fi
 #启动data_num个IoTDB DataNode节点
 for (( j = 1; j <= $data_num; j++ ))
 do
 	echo "starting IoTDB DataNode on ${D_IP_list[${j}]} ..."
-	pid3=$(ssh ${ACCOUNT}@${D_IP_list[${j}]} "${TEST_DATANODE_PATH}/sbin/start-datanode.sh -H ${TEST_DATANODE_PATH}/dn_dump.hprof  > /dev/null 2>&1 &")
+	if [ "${TDE_ENABLED}" = "true" ]; then
+		start_iotdb_node "${D_IP_list[${j}]}" "${TEST_DATANODE_PATH}/sbin/start-datanode.sh -H ${TEST_DATANODE_PATH}/dn_dump.hprof > /dev/null 2>&1 < /dev/null &" || return 1
+	else
+		ssh "${ACCOUNT}@${D_IP_list[${j}]}" "${TEST_DATANODE_PATH}/sbin/start-datanode.sh -H ${TEST_DATANODE_PATH}/dn_dump.hprof > /dev/null 2>&1 < /dev/null &" || return 1
+	fi
 done
 #等待60s，让服务器完成前期准备
 sleep 60
@@ -309,12 +477,13 @@ done
 total_nodes=$(($config_num+$data_num))
 for (( j = 1; j <= $data_num; j++ ))
 do
-	for (( t_wait = 0; t_wait <= 20; t_wait++ ))
+	cluster_ready=0
+	for (( t_wait = 1; t_wait <= 20; t_wait++ ))
 	do
-	  str1=$(ssh ${ACCOUNT}@${D_IP_list[${j}]} "${TEST_DATANODE_PATH}/sbin/start-cli.sh -h ${D_IP_list[${j}]} -p 6667 -e \"show cluster\" | grep 'Total line number = ${total_nodes}'")
-	  if [ "$str1" = "Total line number = 8" ]; then
+	  str1=$(ssh "${ACCOUNT}@${D_IP_list[${j}]}" "${TEST_DATANODE_PATH}/sbin/start-cli.sh -h ${D_IP_list[${j}]} -p 6667 -e \"show cluster\" | grep -F 'Total line number = ${total_nodes}'")
+	  if [ "$str1" = "Total line number = ${total_nodes}" ]; then
 		echo "All Nodes is ready"
-		flag=1
+		cluster_ready=1
 		break
 	  else
 		echo "All Nodes is not ready.Please wait ..."
@@ -322,9 +491,9 @@ do
 		continue
 	  fi
 	done
-	if [ "$flag" = "0" ]; then
+	if [ "$cluster_ready" -ne 1 ]; then
 	  echo "All Nodes is not ready!"
-	  exit -1
+	  return 1
 	fi
 done
 
@@ -345,6 +514,9 @@ if [ "$check_config_num" == "$config_num" ] && [ "$check_data_num" == "$data_num
 		wait
 		echo "All BMs have been started"
 	fi
+	else
+		echo "IoTDB node startup incomplete (ConfigNodes=${check_config_num}/${config_num}, DataNodes=${check_data_num}/${data_num})" >&2
+		return 1
 fi
 }
 # 监控 Benchmark 执行并采集进程、文件句柄和线程指标。
@@ -446,8 +618,11 @@ test_operation() {
 	protocol_class=$3
 	echo "开始测试${ts_type}时间序列！"
 	#复制当前程序到执行位置
-	set_env
-	modify_iotdb_config
+	set_env || return 1
+	modify_iotdb_config || return 1
+	if [ "${TDE_ENABLED}" = "true" ]; then
+		configure_tde || return 1
+	fi
 	if [ "${protocol_class}" = "111" ]; then
 		set_protocol_class 1 1 1
 	elif [ "${protocol_class}" = "222" ]; then
@@ -464,8 +639,11 @@ test_operation() {
 	fi
 
 	mv_config_file ${ts_type} ${data_type}
+	if [ "${TDE_ENABLED}" = "true" ]; then
+		data_type="tde_${data_type}"
+	fi
 	sed -i "s/^HOST=.*$/HOST=${D_IP_list[1]}/g" ${BM_PATH}/conf/config.properties
-	setup_nCmD -c3 -d5 -t1
+	setup_nCmD -c3 -d5 -t1 || return 1
 	change_pwd=$(${TEST_DATANODE_PATH}/sbin/start-cli.sh -h ${D_IP_list[1]} -p 6667 -e "ALTER USER root SET PASSWORD '${IoTDB_PW}'")
 	echo "测试开始！"
 	start_time=`date -d today +"%Y-%m-%d %H:%M:%S"`
@@ -719,6 +897,13 @@ else
 	echo "当前版本${commit_id}未执行过测试，即将编译后启动"
 	init_items
 	test_date_time=`date +%Y%m%d%H%M%S`
+	if [ "${TDE_ENABLED}" = "true" ]; then
+		echo "开始执行透明加密性能测试"
+		test_operation aligned seq_w 223 || exit 1
+		test_operation tablemode seq_w 223 || exit 1
+		test_operation aligned seq_rw 223 || exit 1
+		test_operation tablemode seq_rw 223 || exit 1
+	else
 	########优先测试
 	echo "开始测试普通时间序列顺序写入！"
 	test_operation common seq_w 223
@@ -776,7 +961,9 @@ else
 	test_operation tablemode seq_rw 223
 	echo "开始测试表模型时间序列乱序读写混合！"
 	#test_operation tablemode unseq_rw 223
+	fi
 	###############################测试完成###############################
+	if [ "${TDE_ENABLED}" != "true" ]; then
 	tvlist_start_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
 	tvlist_start_epoch=$(date +%s)
 	tvlist_is_ok=0
@@ -796,6 +983,7 @@ else
 		update_sql02="update ${TASK_TABLENAME} set ${test_type} = 'skip' where ${test_type} is NULL and commit_date_time < '${commit_date_time}'"
 		result_string=$(mysql -h${MYSQLHOSTNAME} -P${PORT} -u${USERNAME} -p${PASSWORD} ${DBNAME} -e "${update_sql02}")
 		exit 1
+	fi
 	fi
 	echo "本轮测试${test_date_time}已结束."
 	update_sql="update ${TASK_TABLENAME} set ${test_type} = 'done' where commit_id = '${commit_id}'"
