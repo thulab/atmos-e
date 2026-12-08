@@ -70,6 +70,7 @@ validate_tde_settings() {
 }
 
 validate_tde_settings || exit 2
+readonly TDE_TESTS_ENABLED="${TDE_ENABLED}"
 # 1. org.apache.iotdb.consensus.simple.SimpleConsensus
 # 2. org.apache.iotdb.consensus.ratis.RatisConsensus
 # 3. org.apache.iotdb.consensus.iot.IoTConsensus
@@ -897,13 +898,8 @@ else
 	echo "当前版本${commit_id}未执行过测试，即将编译后启动"
 	init_items
 	test_date_time=`date +%Y%m%d%H%M%S`
-	if [ "${TDE_ENABLED}" = "true" ]; then
-		echo "开始执行透明加密性能测试"
-		test_operation aligned seq_w 223 || exit 1
-		test_operation tablemode seq_w 223 || exit 1
-		test_operation aligned seq_rw 223 || exit 1
-		test_operation tablemode seq_rw 223 || exit 1
-	else
+	# Run the established suite first with transparent encryption disabled.
+	TDE_ENABLED=false
 	########优先测试
 	echo "开始测试普通时间序列顺序写入！"
 	test_operation common seq_w 223
@@ -961,9 +957,7 @@ else
 	test_operation tablemode seq_rw 223
 	echo "开始测试表模型时间序列乱序读写混合！"
 	#test_operation tablemode unseq_rw 223
-	fi
 	###############################测试完成###############################
-	if [ "${TDE_ENABLED}" != "true" ]; then
 	tvlist_start_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
 	tvlist_start_epoch=$(date +%s)
 	tvlist_is_ok=0
@@ -984,6 +978,13 @@ else
 		result_string=$(mysql -h${MYSQLHOSTNAME} -P${PORT} -u${USERNAME} -p${PASSWORD} ${DBNAME} -e "${update_sql02}")
 		exit 1
 	fi
+	if [ "${TDE_TESTS_ENABLED}" = "true" ]; then
+		TDE_ENABLED=true
+		echo "开始执行透明加密性能测试"
+		test_operation aligned seq_w 223 || exit 1
+		test_operation tablemode seq_w 223 || exit 1
+		test_operation aligned seq_rw 223 || exit 1
+		test_operation tablemode seq_rw 223 || exit 1
 	fi
 	echo "本轮测试${test_date_time}已结束."
 	update_sql="update ${TASK_TABLENAME} set ${test_type} = 'done' where commit_id = '${commit_id}'"

@@ -24,7 +24,8 @@ scenario_task_claim() { external_scenario_claim; }
 # 将运行状态标记阶段委托给外部场景适配器。
 scenario_task_mark_running() { external_scenario_mark_running; }
 # 启动双集群写入旧版实现脚本。
-# TDE cases run by default and read TIMECHODB_KEY_WALLET_PASSWORD when exported. Set CLUSTER_INSERT_2_TDE=false to disable.
+# The baseline suite runs first. TDE cases run afterward by default and read TIMECHODB_KEY_WALLET_PASSWORD when exported.
+# Set CLUSTER_INSERT_2_TDE=false to run only the baseline suite.
 scenario_case_execute() { external_scenario_execute "${SCENARIO_DIR}/../modules/scenarios/cluster_insert_2_legacy.sh"; }
 # 将成功收尾阶段委托给外部场景适配器。
 scenario_task_finish_success() { external_scenario_finish; }
