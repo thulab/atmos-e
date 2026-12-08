@@ -957,6 +957,15 @@ else
 	test_operation tablemode seq_rw 223
 	echo "开始测试表模型时间序列乱序读写混合！"
 	#test_operation tablemode unseq_rw 223
+	###############################表模型（宽表）时间序列###############################
+	echo "开始测试表模型（宽表）时间序列顺序写入！"
+	test_operation tablemode seq_w_2 223
+	echo "开始测试表模型（宽表）时间序列乱序写入！"
+	test_operation tablemode unseq_w_2 223
+	echo "开始测试表模型（宽表）时间序列顺序读写混合！"
+	test_operation tablemode seq_rw_2 223
+	echo "开始测试表模型（宽表）时间序列乱序读写混合！"
+	test_operation tablemode unseq_rw_2 223
 	###############################测试完成###############################
 	tvlist_start_time=$(date -d today +"%Y-%m-%d %H:%M:%S")
 	tvlist_start_epoch=$(date +%s)
@@ -985,6 +994,7 @@ else
 		test_operation tablemode seq_w 223 || exit 1
 		test_operation aligned seq_rw 223 || exit 1
 		test_operation tablemode seq_rw 223 || exit 1
+		test_operation tablemode seq_w_2 223 || exit 1
 	fi
 	echo "本轮测试${test_date_time}已结束."
 	update_sql="update ${TASK_TABLENAME} set ${test_type} = 'done' where commit_id = '${commit_id}'"
