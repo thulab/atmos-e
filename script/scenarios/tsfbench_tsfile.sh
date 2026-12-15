@@ -74,6 +74,7 @@ readonly TSFILE_FORCE_TEST="${TSFILE_FORCE_TEST:-0}"
 readonly TSFILE_NO_UPDATE_SLEEP_SECONDS="${TSFILE_NO_UPDATE_SLEEP_SECONDS:-60}"
 readonly TSFILE_COMMIT_LENGTH="${TSFILE_COMMIT_LENGTH:-12}"
 readonly TSFBENCH_HOME_PER_COMMIT="${TSFBENCH_HOME_PER_COMMIT:-1}"
+readonly TSFBENCH_BACKUP_RETENTION_DAYS="${TSFBENCH_BACKUP_RETENTION_DAYS:-5}"
 
 TSFBENCH_GLOBAL_HOME_DIR="${TSFBENCH_GLOBAL_HOME_BASE_DIR}"
 TSFBENCH_RESULT_ROOT="${TSFBENCH_GLOBAL_RESULT_ROOT}"
@@ -355,9 +356,30 @@ reset_case_config() {
 
 # 校验 TSFile 和 TSFBench 场景所需依赖。
 ensure_runtime_dependencies() {
-    require_commands awk date git grep mkdir mysql sed sleep timeout tr
+    require_commands awk date find git grep mkdir mysql rm sed sleep timeout tr
     if bool_enabled "${TSFILE_BUILD_PYTHON_WHEEL}"; then
         require_command mvn
+    fi
+}
+
+# 清理 TSFBench 结果备份，只保留最近指定天数的记录。
+cleanup_tsfbench_backups() {
+    local result_root="${TSFBENCH_GLOBAL_RESULT_ROOT}"
+    local retention_days="${TSFBENCH_BACKUP_RETENTION_DAYS}"
+    local retention_mtime=""
+
+    [[ "${retention_days}" =~ ^[1-9][0-9]*$ ]] || {
+        log "invalid TSFBENCH_BACKUP_RETENTION_DAYS=${retention_days}"
+        return 1
+    }
+    [ -d "${result_root}" ] || return 0
+
+    # find rounds mtime down to whole days, so +4 removes entries at least 5 days old.
+    retention_mtime="+$((retention_days - 1))"
+    if ! find "${result_root}" -mindepth 1 -maxdepth 1 -type d \
+        -mtime "${retention_mtime}" -exec rm -rf -- {} +; then
+        log "failed to clean expired TSFBench backups under ${result_root}"
+        return 1
     fi
 }
 
@@ -1320,6 +1342,7 @@ main() {
     ensure_runtime_dependencies
     check_password
     mark_test_in_progress
+    cleanup_tsfbench_backups || true
 
     claim_current_tsfile_commit "${force_test}" || claim_status=$?
     if [ "${claim_status}" -eq 10 ]; then
@@ -1341,7 +1364,13 @@ main() {
 }
 
 # 准备 TSFile 场景环境并注册调度状态恢复操作。
-scenario_task_prepare() { trap restore_test_type_file EXIT; ensure_runtime_dependencies; check_password; mark_test_in_progress; }
+scenario_task_prepare() {
+    trap restore_test_type_file EXIT
+    ensure_runtime_dependencies
+    check_password
+    mark_test_in_progress
+    cleanup_tsfbench_backups || true
+}
 # 认领新 TSFile 提交并准备对应候选版本。
 scenario_task_claim() { claim_current_tsfile_commit "${TSFILE_FORCE_TEST}" || return 1; set_commit_scoped_tsfbench_home; prepare_current_tsfile_candidate || return $?; TASK_CTX[commit_id]="${commit_id}"; TASK_CTX[author]="${author}"; TASK_CTX[commit_date_time]="${commit_date_time}"; }
 # TSFile 场景不需要额外的任务运行状态写入。
