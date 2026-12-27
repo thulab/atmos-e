@@ -265,7 +265,11 @@ instance_owns_ports() {
 instance_ports() {
     awk -F= '
         /^[[:space:]]*#/ { next }
-        $1 ~ /^[[:space:]]*[[:alnum:]_]*_port[[:space:]]*$/ {
+        {
+            key = $1
+            gsub(/[[:space:]]/, "", key)
+        }
+        key ~ /^(cn_internal_port|cn_consensus_port|cn_connection_port|cn_metric_prometheus_reporter_port|dn_rpc_port|dn_internal_port|dn_consensus_port|dn_data_region_consensus_port|dn_schema_region_consensus_port|dn_metric_prometheus_reporter_port|dn_mqtt_port|dn_rest_service_port|mqtt_port)$/ {
             value = $2
             gsub(/[[:space:]]/, "", value)
             if (value ~ /^[0-9]+$/) print value
