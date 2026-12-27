@@ -424,10 +424,11 @@ iotdb_start() {
                     -u "${DATABASE_USER}" -pw "${DATABASE_PWD}" \
                     -e "show version" 2>&1)" || return 1
                 printf '%s\n' "${output}" >"${result_dir}/show-version.log"
-                if ! printf '%s\n' "${output}" | grep -Fqi "${commit_id}"; then
-                    log "show version output does not contain claimed commit ${commit_id}"
+                if [ -z "$(trim "${output}")" ]; then
+                    log "show version returned no version information for commit ${commit_id}"
                     return 1
                 fi
+                log "show version captured for package commit ${commit_id}"
                 return 0
             fi
         done

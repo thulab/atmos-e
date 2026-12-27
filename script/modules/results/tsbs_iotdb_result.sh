@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 # Persist one TSBS generation, load, or query phase to MySQL.
+# This file must use LF because the SQL heredoc terminator must match exactly.
 
 result_sql_number() {
     local value="${1:-}"
