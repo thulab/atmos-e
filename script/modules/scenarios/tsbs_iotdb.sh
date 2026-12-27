@@ -46,6 +46,7 @@ readonly TSBS_BIN_DIR="${TSBS_BIN_DIR:-${TSBS_DIR}/bin}"
 readonly TSBS_PACKAGE_ROOT="${TSBS_PACKAGE_ROOT:-${REPOS_PATH}}"
 readonly TSBS_RESULT_ROOT="${TSBS_RESULT_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/results}"
 readonly TSBS_INSTANCE_ROOT="${TSBS_INSTANCE_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/instances}"
+readonly TSBS_GENERATED_DATA_ROOT="${TSBS_GENERATED_DATA_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/generated-data}"
 readonly TSBS_QUERY_TS_END="${QUERY_TS_END:-$(date -u -d "${TS_END} + 1 second" '+%Y-%m-%dT%H:%M:%SZ')}"
 readonly TSBS_PACKAGE_NAME="${TSBS_PACKAGE_NAME:-}"
 readonly TSBS_LICENSE_FILE="${TSBS_LICENSE_FILE:-${ATMOS_PATH}/conf/${TEST_TYPE}/license}"
@@ -78,6 +79,9 @@ package_version=""
 commit_package_dir=""
 query_end_time="${TSBS_QUERY_TS_END}"
 instance_started=0
+generated_data_key=""
+generated_data_dir=""
+generated_data_file=""
 result_phase=""
 result_query_type=""
 result_status=""
@@ -104,7 +108,7 @@ tsbs_result_paths_updated=0
 
 # Check this scenario's local commands and TSBS executables.
 ensure_runtime_dependencies() {
-    require_commands awk bash cp date find grep jq lsof mkdir mv mysql readlink rm sed sleep sort sudo tee timeout tr unzip
+    require_commands awk bash cp date find flock grep jq lsof mkdir mv mysql readlink rm sed sha256sum sleep sort sudo tee timeout tr unzip
 }
 
 # Validate workload parameters before claiming a commit.
@@ -456,6 +460,10 @@ finalize_tsbs_run() {
 
 # Restore the task selector and stop a still-running owned instance on exit.
 tsbs_exit_cleanup() {
+    if [ -n "${run_id}" ] && [[ "${generated_data_key}" =~ ^[[:xdigit:]]{64}$ ]]; then
+        remove_tsbs_data_cache_path \
+            "${TSBS_GENERATED_DATA_ROOT%/}/.${generated_data_key}.${run_id}.partial" || true
+    fi
     finalize_tsbs_run || true
     restore_test_type_file
 }
@@ -714,10 +722,153 @@ run_tsbs_phase() {
     return "${command_status}"
 }
 
+# Build a data-cache key from every input that affects generated TSBS data.
+tsbs_data_cache_key() {
+    local generator_checksum=""
+
+    generator_checksum="$(sha256sum -- "${TSBS_BIN_DIR}/tsbs_generate_data")" || return 1
+    generator_checksum="${generator_checksum%% *}"
+    printf '%s\0' \
+        "iotdb" "${SQL_DIALECT}" "${TIMESTAMP_PRECISION}" "${USE_CASE}" \
+        "${SEED}" "${SCALE}" "${TS_START}" "${TS_END}" "${LOG_INTERVAL}" \
+        "${generator_checksum}" | sha256sum | awk '{print $1}'
+}
+
+# Accept only a complete cache whose manifest matches its content key.
+tsbs_data_cache_is_valid() {
+    local cache_dir="$1"
+    local cache_key="$2"
+    local stored_key=""
+
+    [ -s "${cache_dir}/tsbs-data.dat" ] && [ -f "${cache_dir}/manifest" ] || return 1
+    IFS= read -r stored_key < "${cache_dir}/manifest" || return 1
+    [ "${stored_key}" = "${cache_key}" ]
+}
+
+# Remove only the generated data cache or staging directory for this key.
+remove_tsbs_data_cache_path() {
+    local path="$1"
+    local expected_path=""
+
+    case "${path}" in
+        "${TSBS_GENERATED_DATA_ROOT%/}/${generated_data_key}"|\
+        "${TSBS_GENERATED_DATA_ROOT%/}/.${generated_data_key}.${run_id}.partial")
+            expected_path="${path}"
+            ;;
+        *)
+            log "refusing to remove unexpected generated data path: ${path}"
+            return 1
+            ;;
+    esac
+    [[ "${TSBS_GENERATED_DATA_ROOT}" = /* ]] &&
+        [ "${TSBS_GENERATED_DATA_ROOT}" != "/" ] &&
+        [[ "${generated_data_key}" =~ ^[[:xdigit:]]{64}$ ]] || return 1
+    [ -e "${expected_path}" ] || return 0
+    sudo rm -rf -- "${expected_path}"
+}
+
+# Record a cache hit as a completed data-generation phase for this run.
+record_tsbs_data_cache_hit() {
+    result_phase="generate_data"
+    reset_phase_result
+    result_status="done"
+    result_start_time="$(current_datetime)"
+    result_log_path="${result_dir}/01-generate-data.log"
+    result_remark="reused TSBS data cache ${generated_data_key}"
+    printf '[%s] Reusing generated TSBS data at %s\n' \
+        "$(current_datetime)" "${generated_data_file}" | tee "${result_log_path}"
+    persist_phase_result
+}
+
+# Inspect or populate the cache while holding its process-safe lock.
+ensure_tsbs_data_cache_locked() {
+    local staging_dir="${TSBS_GENERATED_DATA_ROOT%/}/.${generated_data_key}.${run_id}.partial"
+    local manifest_file=""
+    local command_status=0
+
+    generated_data_dir="${TSBS_GENERATED_DATA_ROOT%/}/${generated_data_key}"
+    generated_data_file="${generated_data_dir}/tsbs-data.dat"
+    if tsbs_data_cache_is_valid "${generated_data_dir}" "${generated_data_key}"; then
+        log "reusing generated TSBS data at ${generated_data_file}"
+        record_tsbs_data_cache_hit
+        return $?
+    fi
+
+    if [ -e "${generated_data_dir}" ]; then
+        log "generated TSBS data cache is incomplete; regenerating ${generated_data_dir}"
+        remove_tsbs_data_cache_path "${generated_data_dir}" || return 1
+    else
+        log "no generated TSBS data cache found; generating data for ${generated_data_key}"
+    fi
+    [ ! -e "${staging_dir}" ] || remove_tsbs_data_cache_path "${staging_dir}" || return 1
+    mkdir "${staging_dir}" || return 1
+
+    if run_tsbs_phase generate_data "" 01-generate-data.log \
+        "${TSBS_BIN_DIR}/tsbs_generate_data" \
+        --format=iotdb --sql-dialect="${SQL_DIALECT}" \
+        --timestamp-precision="${TIMESTAMP_PRECISION}" \
+        --use-case="${USE_CASE}" --seed="${SEED}" --scale="${SCALE}" \
+        --timestamp-start="${TS_START}" --timestamp-end="${TS_END}" \
+        --log-interval="${LOG_INTERVAL}" --file="${staging_dir}/tsbs-data.dat"; then
+        :
+    else
+        command_status=$?
+        remove_tsbs_data_cache_path "${staging_dir}" || true
+        return "${command_status}"
+    fi
+    if [ ! -s "${staging_dir}/tsbs-data.dat" ]; then
+        log "TSBS data generator produced an empty file"
+        remove_tsbs_data_cache_path "${staging_dir}" || true
+        return 1
+    fi
+
+    manifest_file="${staging_dir}/manifest"
+    if ! printf '%s\n' "${generated_data_key}" > "${manifest_file}"; then
+        remove_tsbs_data_cache_path "${staging_dir}" || true
+        return 1
+    fi
+    if ! mv -T -- "${staging_dir}" "${generated_data_dir}"; then
+        remove_tsbs_data_cache_path "${staging_dir}" || true
+        return 1
+    fi
+    generated_data_file="${generated_data_dir}/tsbs-data.dat"
+    log "saved generated TSBS data to ${generated_data_file}"
+}
+
+# Resolve the persistent data path and serialize cache creation across runs.
+prepare_tsbs_data_file() {
+    local lock_file=""
+    local lock_fd=""
+    local status=0
+
+    [[ "${TSBS_GENERATED_DATA_ROOT}" = /* ]] &&
+        [ "${TSBS_GENERATED_DATA_ROOT}" != "/" ] || {
+        log "TSBS_GENERATED_DATA_ROOT must be an absolute non-root path"
+        return 20
+    }
+    generated_data_key="$(tsbs_data_cache_key)" || return 1
+    [[ "${generated_data_key}" =~ ^[[:xdigit:]]{64}$ ]] || {
+        log "could not calculate a valid TSBS data cache key"
+        return 1
+    }
+    mkdir -p -- "${TSBS_GENERATED_DATA_ROOT}" || return 1
+    lock_file="${TSBS_GENERATED_DATA_ROOT%/}/.generation.lock"
+    exec {lock_fd}> "${lock_file}" || return 1
+    if ! flock -x "${lock_fd}"; then
+        exec {lock_fd}>&-
+        return 1
+    fi
+
+    ensure_tsbs_data_cache_locked || status=$?
+    flock -u "${lock_fd}" || status=1
+    exec {lock_fd}>&-
+    return "${status}"
+}
+
 # Generate deterministic data and queries, load the database, and run queries.
 scenario_case_execute() {
     local query_type=""
-    local data_file="${result_dir}/tsbs-data.dat"
+    local data_file=""
     local query_file=""
     local query_json=""
     local -a query_types=()
@@ -731,13 +882,8 @@ scenario_case_execute() {
     DATABASE_NAME="${TSBS_DATABASE_NAME}"
 
     log "TSBS ${USE_CASE}/${SQL_DIALECT}: scale=${SCALE}, interval=${LOG_INTERVAL}, workers=${NUM_WORKERS}, query_count=${MAX_QUERIES}"
-    run_tsbs_phase generate_data "" 01-generate-data.log \
-        "${TSBS_BIN_DIR}/tsbs_generate_data" \
-        --format=iotdb --sql-dialect="${SQL_DIALECT}" \
-        --timestamp-precision="${TIMESTAMP_PRECISION}" \
-        --use-case="${USE_CASE}" --seed="${SEED}" --scale="${SCALE}" \
-        --timestamp-start="${TS_START}" --timestamp-end="${TS_END}" \
-        --log-interval="${LOG_INTERVAL}" --file="${data_file}" || return $?
+    prepare_tsbs_data_file || return $?
+    data_file="${generated_data_file}"
 
     for query_type in "${query_types[@]}"; do
         query_file="${result_dir}/queries-${query_type}.dat"
