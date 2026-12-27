@@ -65,6 +65,8 @@ source "${MODULE_DIR}/../../common/runtime_common.sh"
 source "${MODULE_DIR}/../result.sh"
 source "${MODULE_DIR}/../results/tsbs_iotdb_result.sh"
 
+readonly TSBS_BACKUP_ROOT="${TSBS_BACKUP_ROOT:-${BACKUP_PATH}}"
+
 test_date_time=""
 run_id=""
 result_dir=""
@@ -97,10 +99,12 @@ result_max_ms=""
 result_summary_json=""
 result_log_path=""
 result_remark=""
+tsbs_archive_completed=0
+tsbs_result_paths_updated=0
 
 # Check this scenario's local commands and TSBS executables.
 ensure_runtime_dependencies() {
-    require_commands awk cp date find grep jq lsof mkdir mysql pgrep readlink sed sort timeout tr unzip
+    require_commands awk bash cp date find grep jq lsof mkdir mv mysql readlink rm sed sleep sort sudo tee timeout tr unzip
 }
 
 # Validate workload parameters before claiming a commit.
@@ -261,6 +265,23 @@ instance_owns_ports() {
     done
 }
 
+# List processes whose working directory is this isolated deployment.
+instance_process_pids() {
+    local process_cwd=""
+    local pid=""
+    local process_dir=""
+
+    for process_cwd in /proc/[0-9]*/cwd; do
+        [ -e "${process_cwd}" ] || continue
+        pid="${process_cwd#/proc/}"
+        pid="${pid%/cwd}"
+        process_dir="$(readlink -f "${process_cwd}" 2>/dev/null || true)"
+        if [ "${process_dir}" = "${instance_dir}" ]; then
+            printf '%s\n' "${pid}"
+        fi
+    done
+}
+
 # Read all configured IoTDB listen and consensus ports from this package.
 instance_ports() {
     awk -F= '
@@ -284,6 +305,7 @@ stop_tsbs_iotdb() {
     local cn_port=""
     local port=""
     local all_ports_released=1
+    local running_pids=""
 
     [ "${instance_started}" -eq 1 ] || return 0
     if ! instance_owns_ports; then
@@ -291,7 +313,7 @@ stop_tsbs_iotdb() {
         return 1
     fi
     log "stopping TimechoDB instance ${instance_dir}"
-    (cd "${instance_dir}" && bash "${instance_dir}/sbin/stop-standalone.sh") || return 1
+    (cd "${instance_dir}" && bash "${instance_dir}/sbin/stop-standalone.sh") || true
     dn_port="$(awk -F= '$1 ~ /^[[:space:]]*dn_rpc_port[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); value=$2} END {print value}' "${instance_dir}"/conf/*.properties)"
     cn_port="$(awk -F= '$1 ~ /^[[:space:]]*cn_internal_port[[:space:]]*$/ {gsub(/[[:space:]]/, "", $2); value=$2} END {print value}' "${instance_dir}"/conf/*.properties)"
     dn_port="${dn_port:-6667}"
@@ -304,20 +326,137 @@ stop_tsbs_iotdb() {
                 break
             fi
         done
-        if [ "${all_ports_released}" -eq 1 ]; then
+        running_pids="$(instance_process_pids)"
+        if [ "${all_ports_released}" -eq 1 ] && [ -z "${running_pids}" ]; then
             instance_started=0
             return 0
         fi
         sleep 2
         elapsed=$((elapsed + 2))
     done
-    log "TimechoDB ports ${dn_port}/${cn_port} remained open after ${TSBS_STOP_TIMEOUT_SECONDS}s"
+    log "TimechoDB did not stop fully after ${TSBS_STOP_TIMEOUT_SECONDS}s; ports ${dn_port}/${cn_port}, process PID(s) ${running_pids}"
     return 1
+}
+
+# Remove a partial archive created by this process after a copy failure.
+discard_tsbs_archive_staging() {
+    local staging_dir="$1"
+    local expected_dir="${TSBS_BACKUP_ROOT}/.${run_id}.partial.$$"
+
+    [ "${staging_dir}" = "${expected_dir}" ] || return 1
+    path_is_safe "${staging_dir}" || return 1
+    [ -e "${staging_dir}" ] || return 0
+    sudo rm -rf -- "${staging_dir}"
+}
+
+# Copy phase logs, query summaries, and IoTDB logs to a unique NAS directory.
+archive_tsbs_run() {
+    local archive_dir="${TSBS_BACKUP_ROOT}/${run_id}"
+    local staging_dir="${TSBS_BACKUP_ROOT}/.${run_id}.partial.$$"
+    local result_file=""
+    local -a result_files=()
+
+    [ "${tsbs_archive_completed}" -eq 0 ] || return 0
+    [[ "${run_id}" =~ ^[[:alnum:]_.-]+$ ]] || { log "invalid TSBS run id for archive: ${run_id}"; return 1; }
+    case "${TSBS_BACKUP_ROOT}" in
+        "${BACKUP_PATH}"|"${BACKUP_PATH}"/*) ;;
+        *) log "refusing TSBS backup root outside ${BACKUP_PATH}: ${TSBS_BACKUP_ROOT}"; return 1 ;;
+    esac
+    path_is_safe "${archive_dir}" || { log "refusing unsafe TSBS backup path: ${archive_dir}"; return 1; }
+    path_is_safe "${staging_dir}" || { log "refusing unsafe TSBS staging path: ${staging_dir}"; return 1; }
+    [ ! -e "${archive_dir}" ] || { log "TSBS backup already exists, keeping local files: ${archive_dir}"; return 1; }
+    [ ! -e "${staging_dir}" ] || { log "TSBS backup staging path already exists: ${staging_dir}"; return 1; }
+
+    sudo mkdir -p -- "${TSBS_BACKUP_ROOT}" || return 1
+    sudo mkdir -- "${staging_dir}" || return 1
+    if ! sudo mkdir -p -- "${staging_dir}/results" "${staging_dir}/iotdb-logs"; then
+        discard_tsbs_archive_staging "${staging_dir}" || true
+        return 1
+    fi
+
+    if [ -d "${result_dir}" ]; then
+        while IFS= read -r -d '' result_file; do
+            result_files+=("${result_file}")
+        done < <(find "${result_dir}" -maxdepth 1 -type f \
+            ! -name 'tsbs-data.dat' ! -name 'queries-*.dat' -print0)
+        if [ "${#result_files[@]}" -gt 0 ]; then
+            if ! sudo cp -p -- "${result_files[@]}" "${staging_dir}/results/"; then
+                discard_tsbs_archive_staging "${staging_dir}" || true
+                return 1
+            fi
+        fi
+    fi
+
+    if [ -n "${instance_dir}" ] && [ -d "${instance_dir}/logs" ]; then
+        if ! sudo cp -a -- "${instance_dir}/logs/." "${staging_dir}/iotdb-logs/"; then
+            discard_tsbs_archive_staging "${staging_dir}" || true
+            return 1
+        fi
+    fi
+    if ! sudo mv -T -- "${staging_dir}" "${archive_dir}"; then
+        discard_tsbs_archive_staging "${staging_dir}" || true
+        return 1
+    fi
+    tsbs_archive_completed=1
+    log "backed up TSBS results and IoTDB logs to ${archive_dir}"
+}
+
+# Keep database result links valid after their local files are removed.
+update_tsbs_result_paths() {
+    local archive_dir="${TSBS_BACKUP_ROOT}/${run_id}"
+    local normalized_test_date=""
+
+    [ "${tsbs_result_paths_updated}" -eq 0 ] || return 0
+    normalized_test_date="$(normalize_datetime "${test_date_time}")"
+    [[ "${commit_date_time}" =~ ^[0-9]+$ ]] &&
+        [[ "${normalized_test_date}" =~ ^[0-9]+$ ]] || {
+        log "cannot update TSBS result paths with invalid task timestamps"
+        return 1
+    }
+    mysql_exec "UPDATE test_result_tsbs_iotdb
+        SET instance_path = $(sql_quote "${archive_dir}"),
+            log_path = CASE WHEN log_path IS NULL THEN NULL
+                ELSE CONCAT($(sql_quote "${archive_dir}/results/"), SUBSTRING_INDEX(log_path, '/', -1)) END
+        WHERE commit_date_time = ${commit_date_time}
+          AND test_date_time = ${normalized_test_date}
+          AND commit_id = $(sql_quote "${commit_id}")" || return 1
+    tsbs_result_paths_updated=1
+}
+
+# Remove only directories created under the expected run-specific local roots.
+remove_tsbs_run_directory() {
+    local root="$1"
+    local path="$2"
+
+    [ -e "${path}" ] || return 0
+    [[ "${run_id}" =~ ^[[:alnum:]_.-]+$ ]] && [[ "${root}" = /* ]] && \
+        [ "${path}" = "${root%/}/${run_id}" ] || {
+        log "refusing to remove unexpected TSBS path: ${path}"
+        return 1
+    }
+    sudo rm -rf -- "${path}"
+}
+
+# Stop the owned server, archive this run, then clean its local artifacts.
+finalize_tsbs_run() {
+    local stop_status=0
+
+    [ -n "${run_id}" ] || return 0
+    stop_tsbs_iotdb || stop_status=$?
+    archive_tsbs_run || return 1
+    update_tsbs_result_paths || return 1
+    remove_tsbs_run_directory "${TSBS_RESULT_ROOT}" "${result_dir}" || return 1
+    if [ "${stop_status}" -eq 0 ]; then
+        remove_tsbs_run_directory "${TSBS_INSTANCE_ROOT}" "${instance_stage_dir}" || return 1
+    else
+        log "keeping local instance files because TimechoDB shutdown was not confirmed: ${instance_stage_dir}"
+        return "${stop_status}"
+    fi
 }
 
 # Restore the task selector and stop a still-running owned instance on exit.
 tsbs_exit_cleanup() {
-    stop_tsbs_iotdb || true
+    finalize_tsbs_run || true
     restore_test_type_file
 }
 
@@ -406,9 +545,9 @@ iotdb_start() {
 
     check_instance_ports || return 1
     log "starting standalone TimechoDB with DataNode heap ${IOTDB_DN_HEAP}"
+    instance_started=1
     (cd "${instance_dir}" && bash "${instance_dir}/sbin/start-standalone.sh") \
         >"${result_dir}/start-standalone.log" 2>&1 || return 1
-    instance_started=1
 
     for ((attempt = 1; attempt <= TSBS_READY_RETRIES; attempt++)); do
         for password in "${password_candidates[@]}"; do
@@ -653,6 +792,11 @@ on_case_failure() {
         persist_phase_result || true
     fi
     stop_tsbs_iotdb || true
+}
+
+# Finalize successful and failed runs after the framework records their status.
+after_case() {
+    finalize_tsbs_run
 }
 
 # Prepare shared task dependencies and restore scheduler state on exit.
