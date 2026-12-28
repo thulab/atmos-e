@@ -57,7 +57,7 @@ readonly TSBS_STOP_TIMEOUT_SECONDS="${TSBS_STOP_TIMEOUT_SECONDS:-120}"
 
 readonly -a SCENARIO_CASE_DIMENSIONS=(
     "model=${SQL_DIALECT}"
-    "workload=${USE_CASE}"
+    "workload=devops,iot"
     "precision=${TIMESTAMP_PRECISION}"
 )
 
@@ -121,14 +121,10 @@ scenario_validate() {
             esac
             ;;
         tree)
-            [ "${TIMESTAMP_PRECISION}" = "ms" ] || { log "tree dialect supports only ms precision"; return 20; }
-            [ "${USE_CASE}" != "iot" ] || { log "tree dialect supports cpu-only and devops, not iot"; return 20; }
+            log "the devops and iot sequence requires table dialect"
+            return 20
             ;;
         *) log "SQL_DIALECT must be table or tree"; return 20 ;;
-    esac
-    case "${USE_CASE}" in
-        cpu-only|devops|iot) ;;
-        *) log "USE_CASE must be cpu-only, devops, or iot"; return 20 ;;
     esac
     local setting=""
     for setting in SCALE MAX_QUERIES NUM_WORKERS DATABASE_PORT; do
@@ -140,6 +136,24 @@ scenario_validate() {
     date -u -d "${TS_START}" '+%Y-%m-%dT%H:%M:%SZ' >/dev/null 2>&1 || { log "invalid TS_START: ${TS_START}"; return 20; }
     date -u -d "${TS_END}" '+%Y-%m-%dT%H:%M:%SZ' >/dev/null 2>&1 || { log "invalid TS_END: ${TS_END}"; return 20; }
     date -u -d "${query_end_time}" '+%Y-%m-%dT%H:%M:%SZ' >/dev/null 2>&1 || { log "invalid QUERY_TS_END: ${query_end_time}"; return 20; }
+}
+
+# Apply each workload from the framework case matrix before preparing its instance.
+before_case() {
+    USE_CASE="${CASE_WORKLOAD}"
+    result_phase=""
+    result_status=""
+    if [ "${instance_started}" -ne 0 ]; then
+        log "cannot prepare ${USE_CASE}: the previous IoTDB instance is still running"
+        return 1
+    fi
+    tsbs_archive_completed=0
+    tsbs_result_paths_updated=0
+    run_id=""
+    result_dir=""
+    instance_stage_dir=""
+    instance_dir=""
+    log "preparing TSBS ${USE_CASE} with a fresh IoTDB instance"
 }
 
 # Build the TSBS query matrix for the selected IoTDB dialect and use case.
@@ -423,7 +437,8 @@ update_tsbs_result_paths() {
                 ELSE CONCAT($(sql_quote "${archive_dir}/results/"), SUBSTRING_INDEX(log_path, '/', -1)) END
         WHERE commit_date_time = ${commit_date_time}
           AND test_date_time = ${normalized_test_date}
-          AND commit_id = $(sql_quote "${commit_id}")" || return 1
+          AND commit_id = $(sql_quote "${commit_id}")
+          AND use_case = $(sql_quote "${USE_CASE}")" || return 1
     tsbs_result_paths_updated=1
 }
 
@@ -474,6 +489,10 @@ case_prepare() {
     local binary_name=""
     local source_dir="${ATMOS_PATH}/conf/${TEST_TYPE}"
 
+    [ "${instance_started}" -eq 0 ] || {
+        log "refusing to prepare another workload while the previous IoTDB instance is running"
+        return 1
+    }
     resolve_package || return $?
     select_database_password
     for binary_name in tsbs_generate_data tsbs_generate_queries tsbs_load_iotdb tsbs_run_queries_iotdb; do
@@ -482,7 +501,7 @@ case_prepare() {
             return 20
         fi
     done
-    run_id="${commit_id}_${test_date_time}_$$"
+    run_id="${commit_id}_${test_date_time}_${CASE_WORKLOAD}_$$"
     result_dir="${TSBS_RESULT_ROOT}/${run_id}"
     instance_stage_dir="${TSBS_INSTANCE_ROOT}/${run_id}"
     [ ! -e "${result_dir}" ] || { log "result directory already exists: ${result_dir}"; return 20; }
