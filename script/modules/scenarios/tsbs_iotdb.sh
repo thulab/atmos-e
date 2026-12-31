@@ -562,9 +562,13 @@ case_prepare() {
 # Configure DataNode heap memory for the benchmark host.
 iotdb_configure() {
     local datanode_env="${instance_dir}/conf/datanode-env.sh"
+    local properties_file="${instance_dir}/conf/iotdb-system.properties"
 
     [ -f "${datanode_env}" ] || { log "missing DataNode environment file: ${datanode_env}"; return 20; }
+    [ -f "${properties_file}" ] || { log "missing IoTDB properties file: ${properties_file}"; return 20; }
     set_iotdb_datanode_heap_memory "${datanode_env}" "${IOTDB_DN_HEAP}"
+    append_iotdb_metric_properties "${properties_file}" "${TEST_TYPE}"
+    append_iotdb_compaction_disabled_properties "${properties_file}"
 }
 
 # Start standalone and wait for the package to accept CLI connections.
