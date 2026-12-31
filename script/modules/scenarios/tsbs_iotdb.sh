@@ -47,6 +47,9 @@ readonly TSBS_PACKAGE_ROOT="${TSBS_PACKAGE_ROOT:-${REPOS_PATH}}"
 readonly TSBS_RESULT_ROOT="${TSBS_RESULT_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/results}"
 readonly TSBS_INSTANCE_ROOT="${TSBS_INSTANCE_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/instances}"
 readonly TSBS_GENERATED_DATA_ROOT="${TSBS_GENERATED_DATA_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/generated-data}"
+readonly TSBS_DATA_BACKUP_ROOT="${TSBS_DATA_BACKUP_ROOT:-${TEST_INIT_PATH}/tsbs_iotdb/data_bk}"
+readonly TSBS_IOT_DATA_BACKUP_DIR="${TSBS_IOT_DATA_BACKUP_DIR:-${TSBS_DATA_BACKUP_ROOT}/iot}"
+readonly TSBS_DEVOPS_DATA_BACKUP_DIR="${TSBS_DEVOPS_DATA_BACKUP_DIR:-${TSBS_DATA_BACKUP_ROOT}/devops}"
 readonly TSBS_QUERY_TS_END="${QUERY_TS_END:-$(date -u -d "${TS_END} + 1 second" '+%Y-%m-%dT%H:%M:%SZ')}"
 readonly TSBS_PACKAGE_NAME="${TSBS_PACKAGE_NAME:-}"
 readonly TSBS_LICENSE_FILE="${TSBS_LICENSE_FILE:-${ATMOS_PATH}/conf/${TEST_TYPE}/license}"
@@ -105,6 +108,15 @@ result_log_path=""
 result_remark=""
 tsbs_archive_completed=0
 tsbs_result_paths_updated=0
+
+# Return the historical IoTDB data directory for the current TSBS workload.
+tsbs_data_backup_dir() {
+    case "${USE_CASE}" in
+        iot) printf '%s\n' "${TSBS_IOT_DATA_BACKUP_DIR}" ;;
+        devops) printf '%s\n' "${TSBS_DEVOPS_DATA_BACKUP_DIR}" ;;
+        *) log "unsupported TSBS workload for data backup: ${USE_CASE}"; return 20 ;;
+    esac
+}
 
 # Check this scenario's local commands and TSBS executables.
 ensure_runtime_dependencies() {
@@ -884,7 +896,103 @@ prepare_tsbs_data_file() {
     return "${status}"
 }
 
-# Generate deterministic data and queries, load the database, and run queries.
+# Resolve the historical IoTDB data directory for the current TSBS workload.
+resolve_tsbs_data_backup_source() {
+    local backup_dir=""
+
+    backup_dir="$(tsbs_data_backup_dir)" || return $?
+    [[ "${backup_dir}" = /* ]] && [ "${backup_dir}" != "/" ] || {
+        log "TSBS data backup path must be an absolute non-root path: ${backup_dir}"
+        return 20
+    }
+    if [ -d "${backup_dir}" ] && [ -n "$(find "${backup_dir}" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+        printf '%s\n' "${backup_dir}"
+    else
+        return 1
+    fi
+}
+
+# Replace the fresh instance data with the selected historical backup.
+restore_tsbs_historical_data() {
+    local backup_dir=""
+    local source_data=""
+    local target_data="${instance_dir}/data"
+    local log_file="${result_dir}/03-restore-data.log"
+    local source_status=0
+
+    backup_dir="$(tsbs_data_backup_dir)" || return $?
+    [[ "${target_data}" = "${instance_stage_dir%/}"/*/data ||
+        "${target_data}" = "${instance_stage_dir%/}/data" ]] || {
+        log "refusing to replace data outside the isolated TSBS instance: ${target_data}"
+        return 1
+    }
+    source_data="$(resolve_tsbs_data_backup_source)" || source_status=$?
+    if [ "${source_status}" -eq 1 ]; then
+        path_is_safe "${backup_dir}" || {
+            log "refusing to create TSBS data backup outside the allowed test paths: ${backup_dir}"
+            return 1
+        }
+        printf '[%s] historical TSBS data backup is absent at %s; saving the loaded data for future queries\n' \
+            "$(current_datetime)" "${backup_dir}" | tee "${log_file}"
+        if ! stop_tsbs_iotdb; then
+            log "could not stop the write-test IoTDB instance before creating the data backup"
+            return 1
+        fi
+        if ! sudo mkdir -p -- "${backup_dir}"; then
+            log "failed to create historical TSBS data backup directory: ${backup_dir}"
+            return 1
+        fi
+        if ! sudo cp -a -- "${target_data}/." "${backup_dir}/"; then
+            log "failed to save loaded TSBS data to ${backup_dir}"
+            return 1
+        fi
+        result_phase="restore_data"
+        reset_phase_result
+        result_status="done"
+        result_log_path="${log_file}"
+        result_remark="created historical TSBS data backup from the current load at ${backup_dir}"
+        persist_phase_result || return 1
+        log "historical TSBS data backup created, restarting IoTDB before queries"
+        iotdb_start || return $?
+    elif [ "${source_status}" -ne 0 ]; then
+        return "${source_status}"
+    fi
+    [ "${source_status}" -eq 0 ] || return 0
+    case "${source_data}" in
+        "${target_data}"|"${target_data}"/*)
+            log "refusing to restore TSBS data from the live instance directory"
+            return 1
+            ;;
+    esac
+    printf '[%s] restoring historical TSBS data from %s\n' \
+        "$(current_datetime)" "${source_data}" | tee "${log_file}"
+    if ! stop_tsbs_iotdb; then
+        log "could not stop the write-test IoTDB instance before data restore"
+        return 1
+    fi
+    if ! sudo rm -rf -- "${target_data}"; then
+        log "failed to clear fresh IoTDB data directory: ${target_data}"
+        return 1
+    fi
+    if ! sudo mkdir -p -- "${target_data}"; then
+        log "failed to recreate IoTDB data directory: ${target_data}"
+        return 1
+    fi
+    if ! sudo cp -a -- "${source_data}/." "${target_data}/"; then
+        log "failed to copy historical TSBS data from ${backup_dir}"
+        return 1
+    fi
+    result_phase="restore_data"
+    reset_phase_result
+    result_status="done"
+    result_log_path="${log_file}"
+    result_remark="restored historical TSBS data from ${source_data}"
+    persist_phase_result || return 1
+    log "historical TSBS data restored, restarting IoTDB before queries"
+    iotdb_start
+}
+
+# Generate deterministic data, load the database, optionally restore historical data, and run queries.
 scenario_case_execute() {
     local query_type=""
     local data_file=""
@@ -895,7 +1003,7 @@ scenario_case_execute() {
     query_types=( $(tsbs_query_types) )
     TSBS_DATABASE_NAME="${DATABASE_NAME}"
     if [ -z "${TSBS_DATABASE_NAME}" ]; then
-        TSBS_DATABASE_NAME="atmos_tsbs_${run_id//[^[:alnum:]_]/_}"
+        TSBS_DATABASE_NAME="atmos_tsbs_${USE_CASE}"
     fi
     [[ "${TSBS_DATABASE_NAME}" =~ ^[[:alpha:]_][[:alnum:]_]*$ ]] || { log "invalid DATABASE_NAME: ${TSBS_DATABASE_NAME}"; return 20; }
     DATABASE_NAME="${TSBS_DATABASE_NAME}"
@@ -923,6 +1031,8 @@ scenario_case_execute() {
         --timestamp-precision="${TIMESTAMP_PRECISION}" \
         --workers="${NUM_WORKERS}" --do-create-db=true --do-abort-on-exist=true \
         --file="${data_file}" || return $?
+
+    restore_tsbs_historical_data || return $?
 
     for query_type in "${query_types[@]}"; do
         query_file="${result_dir}/queries-${query_type}.dat"
