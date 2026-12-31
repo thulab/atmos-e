@@ -230,6 +230,7 @@ publish_distribution() {
     local source_dir=""
     local target_dir="${REPO_PATH}/${commit_id}/apache-iotdb"
     local properties_file="${target_dir}/conf/iotdb-system.properties"
+    local newnasdata_dir="/newnasdata/repository/timecho/${commit_id}/apache-iotdb"
 
     source_dir="$(resolve_distribution_dir)" || die "missing compiled IoTDB distribution under ${IOTDB_PATH}/distribution/target"
 
@@ -246,6 +247,9 @@ publish_distribution() {
     if [ -f "${properties_file}" ]; then
         printf '%s\n' "enforce_strong_password=false" >> "${properties_file}"
     fi
+    rm -rf -- "${newnasdata_dir}"
+    mkdir -p "${newnasdata_dir}"
+    cp -rf "${target_dir}/." "${newnasdata_dir}/"
 }
 
 # 编译当前已检出的 IoTDB 提交并保存构建日志。
