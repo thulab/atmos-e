@@ -120,7 +120,7 @@ tsbs_data_backup_dir() {
 
 # Check this scenario's local commands and TSBS executables.
 ensure_runtime_dependencies() {
-    require_commands awk bash cp date find flock grep jq lsof mkdir mv mysql readlink rm sed sha256sum sleep sort sudo tee timeout tr unzip
+    require_commands awk bash cp date find flock grep jq lsof mkdir mktemp mv mysql readlink rm sed sha256sum sleep sort sudo tee timeout tr unzip
 }
 
 # Validate workload parameters before claiming a commit.
@@ -900,100 +900,92 @@ prepare_tsbs_data_file() {
     return "${status}"
 }
 
-# Resolve the historical IoTDB data directory for the current TSBS workload.
-resolve_tsbs_data_backup_source() {
-    local backup_dir=""
+# Permit first-time backup creation under the TSBS backup root or existing test paths.
+tsbs_backup_creation_allowed() {
+    local backup_dir="$1"  # Already canonicalized by the caller.
+    local backup_root=""
 
-    backup_dir="$(tsbs_data_backup_dir)" || return $?
-    [[ "${backup_dir}" = /* ]] && [ "${backup_dir}" != "/" ] || {
-        log "TSBS data backup path must be an absolute non-root path: ${backup_dir}"
-        return 20
-    }
-    if [ -d "${backup_dir}" ] && [ -n "$(find "${backup_dir}" -mindepth 1 -print -quit 2>/dev/null)" ]; then
-        printf '%s\n' "${backup_dir}"
-    else
-        return 1
+    path_is_safe "${backup_dir}" && return 0
+    [[ "${TSBS_DATA_BACKUP_ROOT}" = /* ]] || return 1
+    backup_root="$(readlink -m -- "${TSBS_DATA_BACKUP_ROOT}")" || return 1
+    [[ "${backup_root}" != / && "${backup_dir}" = "${backup_root}"/* ]]
+}
+
+# Publish a complete snapshot. An interrupted copy must never become a restore source.
+save_tsbs_data_backup() {
+    local source_data="$1"
+    local backup_dir="$2"
+    local staging_dir=""
+
+    sudo mkdir -p -- "${backup_dir%/*}/" || return 1
+    staging_dir="$(sudo mktemp -d -- "${backup_dir}.partial.XXXXXXXX")" || return 1
+    if sudo cp -a -- "${source_data}/." "${staging_dir}/" &&
+        sudo mv -T -- "${staging_dir}" "${backup_dir}"; then
+        return 0
     fi
+    sudo rm -rf -- "${staging_dir}"
+    return 1
 }
 
 # Replace the fresh instance data with the selected historical backup.
 restore_tsbs_historical_data() {
     local backup_dir=""
-    local source_data=""
     local target_data="${instance_dir}/data"
-    local log_file="${result_dir}/03-restore-data.log"
-    local source_status=0
+    local resolved_data=""
+    local backup_entry=""
+    local success_remark=""
 
-    backup_dir="$(tsbs_data_backup_dir)" || return $?
-    [[ "${target_data}" = "${instance_stage_dir%/}"/*/data ||
-        "${target_data}" = "${instance_stage_dir%/}/data" ]] || {
-        log "refusing to replace data outside the isolated TSBS instance: ${target_data}"
-        return 1
-    }
-    source_data="$(resolve_tsbs_data_backup_source)" || source_status=$?
-    if [ "${source_status}" -eq 1 ]; then
-        path_is_safe "${backup_dir}" || {
-            log "refusing to create TSBS data backup outside the allowed test paths: ${backup_dir}"
-            return 1
-        }
-        printf '[%s] historical TSBS data backup is absent at %s; saving the loaded data for future queries\n' \
-            "$(current_datetime)" "${backup_dir}" | tee "${log_file}"
-        if ! stop_tsbs_iotdb; then
-            log "could not stop the write-test IoTDB instance before creating the data backup"
-            return 1
-        fi
-        if ! sudo mkdir -p -- "${backup_dir}"; then
-            log "failed to create historical TSBS data backup directory: ${backup_dir}"
-            return 1
-        fi
-        if ! sudo cp -a -- "${target_data}/." "${backup_dir}/"; then
-            log "failed to save loaded TSBS data to ${backup_dir}"
-            return 1
-        fi
-        result_phase="restore_data"
-        reset_phase_result
-        result_status="done"
-        result_log_path="${log_file}"
-        result_remark="created historical TSBS data backup from the current load at ${backup_dir}"
-        persist_phase_result || return 1
-        log "historical TSBS data backup created, restarting IoTDB before queries"
-        iotdb_start || return $?
-    elif [ "${source_status}" -ne 0 ]; then
-        return "${source_status}"
-    fi
-    [ "${source_status}" -eq 0 ] || return 0
-    case "${source_data}" in
-        "${target_data}"|"${target_data}"/*)
-            log "refusing to restore TSBS data from the live instance directory"
-            return 1
-            ;;
-    esac
-    printf '[%s] restoring historical TSBS data from %s\n' \
-        "$(current_datetime)" "${source_data}" | tee "${log_file}"
-    if ! stop_tsbs_iotdb; then
-        log "could not stop the write-test IoTDB instance before data restore"
-        return 1
-    fi
-    if ! sudo rm -rf -- "${target_data}"; then
-        log "failed to clear fresh IoTDB data directory: ${target_data}"
-        return 1
-    fi
-    if ! sudo mkdir -p -- "${target_data}"; then
-        log "failed to recreate IoTDB data directory: ${target_data}"
-        return 1
-    fi
-    if ! sudo cp -a -- "${source_data}/." "${target_data}/"; then
-        log "failed to copy historical TSBS data from ${backup_dir}"
-        return 1
-    fi
     result_phase="restore_data"
     reset_phase_result
+    result_log_path="${result_dir}/03-restore-data.log"
+    result_remark="invalid historical TSBS backup directory for ${USE_CASE}"
+    backup_dir="$(tsbs_data_backup_dir)" || return $?
+    result_remark="historical TSBS backup must be an absolute non-root directory: ${backup_dir}"
+    [[ "${backup_dir}" = /* ]] || return 20
+    backup_dir="$(readlink -m -- "${backup_dir}")" || return 20
+    [[ "${backup_dir}" != / ]] || return 20
+    [[ "${target_data}" = "${instance_stage_dir%/}"/*/data ||
+        "${target_data}" = "${instance_stage_dir%/}/data" ]] || {
+        result_remark="refusing to replace data outside the isolated TSBS instance: ${target_data}"
+        return 1
+    }
+    resolved_data="$(readlink -m -- "${target_data}")" || return 1
+    if [[ "${backup_dir}/" = "${resolved_data}/"* || "${resolved_data}/" = "${backup_dir}/"* ]]; then
+        result_remark="historical TSBS backup overlaps live data: ${backup_dir}"
+        return 20
+    fi
+    if [ -e "${backup_dir}" ]; then
+        result_remark="failed to inspect historical TSBS data backup directory: ${backup_dir}"
+        [ -d "${backup_dir}" ] || return 1
+        backup_entry="$(find "${backup_dir}" -mindepth 1 -print -quit)" || return 1
+    fi
+    if [ -z "${backup_entry}" ]; then
+        result_remark="refusing to create TSBS data backup outside the allowed backup and test paths: ${backup_dir}"
+        tsbs_backup_creation_allowed "${backup_dir}" || return 1
+    fi
+
+    log "preparing historical TSBS data at ${backup_dir}" | tee "${result_log_path}"
+    result_remark="could not stop IoTDB before accessing historical backup ${backup_dir}"
+    stop_tsbs_iotdb || return $?
+    if [ -z "${backup_entry}" ]; then
+        result_remark="failed to save loaded TSBS data to ${backup_dir}"
+        save_tsbs_data_backup "${target_data}" "${backup_dir}" || return 1
+        success_remark="created historical TSBS data backup from the current load at ${backup_dir}"
+    else
+        result_remark="failed to clear fresh IoTDB data directory: ${target_data}"
+        sudo rm -rf -- "${target_data}" || return 1
+        result_remark="failed to recreate IoTDB data directory: ${target_data}"
+        sudo mkdir -p -- "${target_data}" || return 1
+        result_remark="failed to copy historical TSBS data from ${backup_dir}"
+        sudo cp -a -- "${backup_dir}/." "${target_data}/" || return 1
+        success_remark="restored historical TSBS data from ${backup_dir}"
+    fi
+    log "${success_remark}, restarting IoTDB before queries" | tee -a "${result_log_path}"
+    result_remark="failed to restart IoTDB after preparing historical backup ${backup_dir}"
+    iotdb_start || return $?
     result_status="done"
-    result_log_path="${log_file}"
-    result_remark="restored historical TSBS data from ${source_data}"
-    persist_phase_result || return 1
-    log "historical TSBS data restored, restarting IoTDB before queries"
-    iotdb_start
+    result_remark="${success_remark}"
+    persist_phase_result || return 60
 }
 
 # Generate deterministic data, load the database, optionally restore historical data, and run queries.
@@ -1056,18 +1048,26 @@ scenario_case_execute() {
 # Record startup, deployment, or framework phase failures to the result table.
 on_case_failure() {
     local status="${1:-1}"
+    local last_phase="${result_phase}"
 
     if [ -z "${result_phase}" ] || [ "${result_status}" = "done" ]; then
         result_phase="case"
         reset_phase_result
         result_status="failed"
         result_exit_code="${status}"
-        result_remark="case failed before a TSBS phase could be persisted"
+        if [ -n "${last_phase}" ]; then
+            result_remark="case failed (last TSBS phase: ${last_phase})"
+        else
+            result_remark="case failed before starting a TSBS phase"
+        fi
         persist_phase_result || true
     elif [ "${result_status}" = "running" ]; then
         result_status="failed"
         result_exit_code="${status}"
-        result_remark="case stopped during ${result_phase}"
+        result_remark="${result_remark:-case stopped during ${result_phase}}"
+        if [ -n "${result_log_path}" ]; then
+            log "${result_remark}" | tee -a "${result_log_path}" >&2
+        fi
         persist_phase_result || true
     fi
     stop_tsbs_iotdb || true
